@@ -330,7 +330,7 @@ final class SerialSession {
         if remote { sshSupportStatus = .checking; sshDeviceError = nil }
         let endpoint = ssh.map { "ssh://" + $0.authority + path } ?? path
         do {
-            let stream: AsyncThrowingStream<Data, Error>
+            let stream: AsyncThrowingStream<SerialReceiveBatch, Error>
             if let ssh { stream = try await sshTransport.open(ssh, configuration: configuration, generation: token) }
             else { stream = try await transport.open(configuration, generation: token) }
             let report = remote ? await sshTransport.checkedSupport(for: token) : nil
@@ -361,11 +361,9 @@ final class SerialSession {
             appendSystem(AppText.connectedMessage(endpoint, configurationSummary, flowControl.title))
             streamTask = Task { [weak self] in
                 do {
-                    for try await data in stream {
+                    for try await batch in stream {
                         guard let self, self.sessionID == token, !Task.isCancelled else { break }
-                        self.pendingReceivedBytes += data.count
-                        self.pendingEntries.append(LogEntry(date: Date(), direction: .received, data: data, text: ""))
-                        self.scheduleFlush()
+                        self.receive(batch)
                     }
                 } catch {
                     guard let self, self.sessionID == token else { return }
@@ -394,6 +392,18 @@ final class SerialSession {
             appendSystem(error.localizedDescription)
         }
         flush()
+    }
+
+    func receive(_ batch: SerialReceiveBatch) {
+        if batch.discardedBytes > 0 {
+            flush()
+            decoder = StreamingTextDecoder(encoding: encoding)
+            resetScriptProcessing(clearOutput: false)
+            appendSystem(AppText.receiveBacklogDiscarded(batch.discardedBytes))
+        }
+        pendingReceivedBytes += batch.data.count + batch.discardedBytes
+        pendingEntries.append(LogEntry(date: Date(), direction: .received, data: batch.data, text: ""))
+        scheduleFlush()
     }
 
     func disconnect() async {

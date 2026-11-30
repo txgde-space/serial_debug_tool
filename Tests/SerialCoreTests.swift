@@ -53,12 +53,12 @@ private func readMaster(_ descriptor: Int32, count: Int) async throws -> Data {
     return result
 }
 
-private func collect(_ stream: AsyncThrowingStream<Data, Error>, count: Int) async throws -> Data {
+private func collect(_ stream: AsyncThrowingStream<SerialReceiveBatch, Error>, count: Int) async throws -> Data {
     try await withThrowingTaskGroup(of: Data.self) { group in
         group.addTask {
             var bytes = Data()
             for try await data in stream {
-                bytes.append(data)
+                bytes.append(data.data)
                 if bytes.count >= count { return bytes }
             }
             throw CheckError(message: "stream ended before expected bytes")
@@ -737,6 +737,91 @@ struct PayloadTests {
 
 @Suite("Virtual serial integration", .serialized)
 struct SerialIntegrationTests {
+    @Test func overloadedLocalConnectionStillReceivesAndSends() async throws {
+        let terminal = try PseudoTerminal()
+        let transport = SerialTransport(receiveCapacity: 64)
+        let stream = try await transport.open(SerialConfiguration(path: terminal.path))
+        let payload = Data((0..<512).map { UInt8($0 % 256) })
+        try #require(payload.withUnsafeBytes { Darwin.write(terminal.master, $0.baseAddress, payload.count) } == payload.count)
+        try await Task.sleep(for: .milliseconds(80))
+        let retained = try await collect(stream, count: 64)
+        #expect(retained == payload.suffix(64))
+        #expect(try await transport.write(Data("PING".utf8)) == 4)
+        #expect(try await readMaster(terminal.master, count: 4) == Data("PING".utf8))
+        try receiveFromDevice("LATEST\r\n", terminal: terminal)
+        #expect(try await collect(stream, count: 8) == Data("LATEST\r\n".utf8))
+        await transport.close()
+    }
+
+    @Test @MainActor
+    func receiveGapResetsDecoderAndReportsWithoutAnAlert() throws {
+        let context = try WindowTestContext()
+        defer { context.cleanUp() }
+        let session = context.session()
+        session.receive(SerialReceiveBatch(data: Data([0xE4]))) // Incomplete UTF-8 character.
+        session.receive(SerialReceiveBatch(data: Data([0xB8, 0xAD, 10]), discardedBytes: 123))
+        session.refreshLocalization()
+        #expect(session.receivedBytes == 127)
+        #expect(session.errorMessage == nil)
+        #expect(session.logText.contains(AppText.receiveBacklogDiscarded(123)))
+        #expect(!session.logText.contains("中")) // Cannot join bytes across a known gap.
+    }
+
+    @Test @MainActor
+    func sustainedGNSSReceiveWhileDisplayIsPaused() async throws {
+        let terminal = try PseudoTerminal()
+        let context = try WindowTestContext()
+        defer { context.cleanUp() }
+        let session = context.session()
+        session.selectedPath = terminal.path
+        session.baudRate = "115200"
+        await session.connect()
+        try #require(session.isConnected)
+        var total = 0
+        for index in 0..<240 {
+            // Approximately 11 KB/s, close to the payload rate of 115200 8N1.
+            let line = "$GPRMC,155100.00,A,4349.18040,N,12516.71117,E,0.00,0.00,161126,,,A*73\r\n"
+                + "$GPGGA,155100.00,,,,,0,00,99.99,,,,,,*66\r\n"
+            try receiveFromDevice(line, terminal: terminal)
+            total += line.utf8.count
+            if index == 60 { session.paused = true }
+            if index == 180 { session.paused = false }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await waitUntil { session.receivedBytes == total || !session.isConnected }
+        #expect(session.isConnected)
+        #expect(session.receivedBytes == total)
+        #expect(session.errorMessage == nil)
+        #expect(session.logText.contains("$GPGGA,155100.00"))
+        await session.disconnect()
+    }
+
+    @Test func fragmentedReceiveSurvivesTemporarilyBusyConsumer() async throws {
+        let terminal = try PseudoTerminal()
+        let transport = SerialTransport()
+        let stream = try await transport.open(SerialConfiguration(path: terminal.path, baudRate: 115200))
+        // A busy UI must not exhaust the receive queue with only a few KB of telemetry.
+        // Each small write is separated so it normally produces a distinct readiness event.
+        var expected = Data()
+        for index in 0..<300 {
+            let fragment = Data([UInt8(48 + index % 10)])
+            let count = fragment.withUnsafeBytes { Darwin.write(terminal.master, $0.baseAddress, fragment.count) }
+            try #require(count == fragment.count)
+            expected.append(fragment)
+            try await Task.sleep(for: .milliseconds(3))
+        }
+        // Resume consumption after the simulated UI stall, then verify continued reception.
+        do {
+            #expect(try await collect(stream, count: expected.count) == expected)
+            try receiveFromDevice("STILL CONNECTED\r\n", terminal: terminal)
+            #expect(try await collect(stream, count: 17) == Data("STILL CONNECTED\r\n".utf8))
+        } catch {
+            await transport.close()
+            throw error
+        }
+        await transport.close()
+    }
+
     @Test func binaryWriteAndFragmentedReceive() async throws {
         let terminal = try PseudoTerminal()
         let transport = SerialTransport()

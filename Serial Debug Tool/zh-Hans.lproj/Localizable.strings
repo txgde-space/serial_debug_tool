@@ -157,7 +157,7 @@
 "error.sendCancelled" = "发送已取消。";
 "error.deviceDisconnected" = "设备已断开连接。";
 "error.readFailed" = "读取失败，设备可能已移除";
-"error.receiveQueueFull" = "接收队列已满，已停止连接以避免静默丢失数据。";
+"log.receiveBacklogDiscarded" = "接收积压，已丢弃最旧的 %1$lld 字节，继续接收新数据。";
 "preset.editing" = "正在编辑";
 "preset.saveShortcut" = "⌘↩ 保存";
 "preset.placeholder" = "输入预设命令内容…";

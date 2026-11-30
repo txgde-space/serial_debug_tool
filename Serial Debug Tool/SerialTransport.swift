@@ -9,12 +9,24 @@ struct SerialTransportError: LocalizedError, Sendable {
     var errorDescription: String? { message }
 }
 
+struct SerialReceiveBatch: Sendable {
+    let data: Data
+    /// Bytes skipped immediately before this batch, delivered atomically with the new tail.
+    var discardedBytes: Int = 0
+}
+
 /// All descriptor access stays on this actor. Reads and writes never block the UI.
 actor SerialTransport {
+    private let receiveCapacity: Int
+
+    init(receiveCapacity: Int = 8 * 1024 * 1024) {
+        self.receiveCapacity = receiveCapacity
+    }
+
     private var descriptor: Int32 = -1
     private var readBuffer = [UInt8](repeating: 0, count: 16_384)
     private var originalOptions: termios?
-    private var continuation: AsyncThrowingStream<Data, Error>.Continuation?
+    private var receiveBuffer: SerialReceiveBuffer?
     private var reader: Task<Void, Never>?
     private var readEvents: DescriptorReadEvents?
     private var generation = UUID()
@@ -30,7 +42,7 @@ actor SerialTransport {
             Darwin.close(descriptor)
         }
         if let leasedPath { SerialPortRegistry.shared.release(leasedPath) }
-        continuation?.finish()
+        receiveBuffer?.finish()
     }
 
     static func availablePorts() -> [SerialPort] {
@@ -52,7 +64,7 @@ actor SerialTransport {
         return paths.sorted().map { SerialPort(path: $0) }
     }
 
-    func open(_ configuration: SerialConfiguration, generation token: UUID = UUID()) throws -> AsyncThrowingStream<Data, Error> {
+    func open(_ configuration: SerialConfiguration, generation token: UUID = UUID()) throws -> AsyncThrowingStream<SerialReceiveBatch, Error> {
         guard descriptor < 0 else { throw SerialTransportError(message: AppText.disconnectFirst) }
         guard configuration.path.hasPrefix("/dev/"),
               (1...4_000_000).contains(configuration.baudRate),
@@ -127,9 +139,9 @@ actor SerialTransport {
         leasedPath = path
         originalOptions = saved
         generation = token
-        let pair = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(128))
-        continuation = pair.continuation
-        continuation?.onTermination = { [weak self] _ in
+        let buffer = SerialReceiveBuffer(capacity: receiveCapacity)
+        receiveBuffer = buffer
+        let stream = buffer.stream { [weak self] in
             Task { await self?.close(ifGeneration: token) }
         }
         configured = true
@@ -139,7 +151,7 @@ actor SerialTransport {
                 events.rearm()
             }
         }
-        return pair.stream
+        return stream
     }
 
     func close(ifGeneration token: UUID? = nil) {
@@ -158,8 +170,8 @@ actor SerialTransport {
         if let leasedPath { SerialPortRegistry.shared.release(leasedPath) }
         leasedPath = nil
         originalOptions = nil
-        continuation?.finish()
-        continuation = nil
+        receiveBuffer?.finish()
+        receiveBuffer = nil
         writing = false
     }
 
@@ -207,24 +219,136 @@ actor SerialTransport {
             } else if count < 0, errno == EAGAIN || errno == EWOULDBLOCK {
                 break
             } else {
-                if !received.isEmpty { _ = continuation?.yield(received) }
                 let message = count == 0 ? AppText.deviceDisconnected : Self.posixError(AppText.readFailed).message
-                continuation?.finish(throwing: SerialTransportError(message: message))
+                if !received.isEmpty { receiveBuffer?.append(received) }
+                receiveBuffer?.finish(throwing: SerialTransportError(message: message))
                 close(ifGeneration: token)
                 return false
             }
         }
-        if !received.isEmpty, case .dropped = continuation?.yield(received) {
-            continuation?.finish(throwing: SerialTransportError(message: AppText.receiveQueueFull))
-            close(ifGeneration: token)
-            return false
-        }
+        if !received.isEmpty { receiveBuffer?.append(received) }
         return true
     }
 
     private static func posixError(_ operation: String) -> SerialTransportError {
         let code = errno
         return SerialTransportError(message: AppText.systemError(operation, String(cString: strerror(code)), code))
+    }
+}
+
+/// Bounds queued bytes, not OS read events: a USB driver may deliver one byte per event.
+/// A slow consumer receives coalesced batches. Overload evicts the oldest unread bytes,
+/// reports the gap with the retained tail, and never stops the connection.
+/// Mutable state is protected by lock; notifications carry no payload.
+final class SerialReceiveBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let capacity: Int
+    private let batchSize: Int
+    private var bytes = Data()
+    private var offset = 0
+    private var discardedBytes = 0
+    private var finished = false
+    private var failure: (any Error)?
+    private let notifications: AsyncStream<Void>
+    private let notification: AsyncStream<Void>.Continuation
+
+    init(capacity: Int = 8 * 1024 * 1024, batchSize: Int = 65_536) {
+        precondition(capacity > 0 && batchSize > 0)
+        self.capacity = capacity
+        self.batchSize = batchSize
+        let pair = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        notifications = pair.stream
+        notification = pair.continuation
+    }
+
+    func append(_ data: Data) {
+        let accepted = lock.withLock {
+            guard !finished, !data.isEmpty else { return false }
+            let unread = bytes.count - offset
+            if data.count >= capacity {
+                discardedBytes += unread + data.count - capacity
+                bytes = Data(data.suffix(capacity))
+                offset = 0
+            } else {
+                let overflow = unread + data.count - capacity
+                if overflow > 0 {
+                    // Leave headroom so sustained overload doesn't copy the whole buffer per read.
+                    let removed = max(overflow, unread / 4)
+                    offset += removed
+                    discardedBytes += removed
+                }
+                if offset > 0 && bytes.count + data.count > capacity {
+                    bytes = Data(bytes.dropFirst(offset))
+                    offset = 0
+                }
+                bytes.append(data)
+            }
+            return true
+        }
+        if accepted { notification.yield(()) }
+    }
+
+    func finish(throwing error: (any Error)? = nil) {
+        lock.withLock {
+            guard !finished else { return }
+            finished = true
+            failure = error
+        }
+        notification.finish()
+    }
+
+    func stream(onTermination: @escaping @Sendable () -> Void = {}) -> AsyncThrowingStream<SerialReceiveBatch, Error> {
+        let consumer = Consumer(buffer: self, onTermination: onTermination)
+        return AsyncThrowingStream(unfolding: { try await consumer.next() })
+    }
+
+    private func next() async throws -> SerialReceiveBatch? {
+        var iterator = notifications.makeAsyncIterator()
+        while true {
+            try Task.checkCancellation()
+            let state: (SerialReceiveBatch?, Bool, (any Error)?) = lock.withLock {
+                if offset < bytes.count {
+                    let end = min(bytes.count, offset + batchSize)
+                    let data = bytes.subdata(in: offset..<end)
+                    offset = end
+                    if offset == bytes.count {
+                        bytes.removeAll(keepingCapacity: true)
+                        offset = 0
+                    }
+                    let batch = SerialReceiveBatch(data: data, discardedBytes: discardedBytes)
+                    discardedBytes = 0
+                    return (batch, false, nil)
+                }
+                return (nil, finished, failure)
+            }
+            if let data = state.0 { return data }
+            if let error = state.2 { throw error }
+            if state.1 { return nil }
+            // A notification posted between the locked check and this await is retained.
+            _ = await iterator.next()
+        }
+    }
+
+    /// The stream owns this token, so abandoning or cancelling it also closes the transport.
+    private final class Consumer: Sendable {
+        let buffer: SerialReceiveBuffer
+        let onTermination: @Sendable () -> Void
+
+        init(buffer: SerialReceiveBuffer, onTermination: @escaping @Sendable () -> Void) {
+            self.buffer = buffer
+            self.onTermination = onTermination
+        }
+
+        deinit { onTermination() }
+
+        func next() async throws -> SerialReceiveBatch? {
+            try await withTaskCancellationHandler {
+                try await buffer.next()
+            } onCancel: {
+                buffer.finish()
+                onTermination()
+            }
+        }
     }
 }
 

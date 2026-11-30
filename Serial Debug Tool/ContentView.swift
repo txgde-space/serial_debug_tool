@@ -18,9 +18,9 @@ struct ContentView: View {
     @State private var customBaudRate = ""
     @State private var sendMode: SendMode = .command
     @State private var editingPresetID: UUID?
-    @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
+    @State private var showingSidebar = true
     @State private var isWindowNarrow = false
-    @State private var sidebarCollapsedForWidth = false
+    @State private var showingCompactConnections = false
     @State private var windowTitle = AppText.appName
     @State private var editingWindowTitle = false
     @State private var windowTitleDraft = ""
@@ -42,55 +42,44 @@ struct ContentView: View {
     private let baudRates = [300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1_000_000, 1_500_000, 2_000_000]
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            sidebar
-                .navigationSplitViewColumnWidth(min: 220, ideal: 232, max: 280)
-        } detail: {
-            VStack(spacing: 0) {
-                VSplitView {
-                    VStack(spacing: 0) {
-                        receiveControls
-                        terminal
-                            .frame(minHeight: 80)
-                    }
-                    .frame(minHeight: 180, maxHeight: .infinity)
-                    .layoutPriority(1)
-
-                    ZStack(alignment: .topLeading) {
-                        switch sendMode {
-                        case .command:
-                            sendPanel
-                                .transition(sendPanelTransition)
-                                .zIndex(1)
-                        case .presets:
-                            presetsPanel
-                                .transition(sendPanelTransition)
-                                .zIndex(2)
-                        }
-                    }
-                    .frame(
-                        minHeight: editingPresetID == nil ? 224 : 272,
-                        idealHeight: editingPresetID == nil ? 224 : 272,
-                        maxHeight: .infinity
-                    )
-                    .clipped()
-                    .animation(sendPanelAnimation, value: sendMode)
-                    .animation(interfaceAnimation, value: editingPresetID)
+        NavigationStack {
+            HStack(spacing: 0) {
+                if !isWindowNarrow && showingSidebar {
+                    sidebar
+                        .frame(width: 260)
+                    Divider()
                 }
-                Divider()
-                footer
+                monitorContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(minWidth: min(450, minimumWindowWidth))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .navigationSplitViewStyle(.balanced)
-        .navigationTitle(windowTitle)
         .frame(minWidth: minimumWindowWidth, minHeight: 640)
         .onGeometryChange(for: Bool.self) { geometry in
             geometry.size.width < 960
         } action: { isNarrow in
             updateSidebarForWidth(isNarrow: isNarrow)
         }
+        .navigationTitle(windowTitle)
+        .toolbar(removing: .sidebarToggle)
         .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    if isWindowNarrow {
+                        showingCompactConnections.toggle()
+                    } else {
+                        showingSidebar.toggle()
+                    }
+                } label: {
+                    Label(AppText.connectionSettings, systemImage: "sidebar.left")
+                }
+                .help(AppText.connectionSettings)
+                .accessibilityIdentifier("connectionPanelToggle")
+                .popover(isPresented: $showingCompactConnections, arrowEdge: .top) {
+                    sidebar
+                        .frame(width: 300, height: 560)
+                }
+            }
             ToolbarItem(placement: .navigation) {
                 Button {
                     windowTitleDraft = windowTitle
@@ -128,9 +117,6 @@ struct ContentView: View {
             }
         }
         .task {
-            // Apply the launch default after the split view restores its saved state.
-            await Task.yield()
-            columnVisibility = isWindowNarrow ? .detailOnly : .all
             await session.monitor()
         }
         .onChange(of: session.presets.map(\.id)) { _, ids in
@@ -203,15 +189,53 @@ struct ContentView: View {
         }
     }
 
+    private var monitorContent: some View {
+        VStack(spacing: 0) {
+            VSplitView {
+                VStack(spacing: 0) {
+                    receiveControls
+                    terminal
+                        .frame(minHeight: 80)
+                }
+                .frame(minHeight: 180, maxHeight: .infinity)
+                .layoutPriority(1)
+
+                ZStack(alignment: .topLeading) {
+                    switch sendMode {
+                    case .command:
+                        sendPanel
+                            .transition(sendPanelTransition)
+                            .zIndex(1)
+                    case .presets:
+                        presetsPanel
+                            .transition(sendPanelTransition)
+                            .zIndex(2)
+                    }
+                }
+                .frame(
+                    minHeight: editingPresetID == nil ? 224 : 272,
+                    idealHeight: editingPresetID == nil ? 224 : 272,
+                    maxHeight: .infinity
+                )
+                .clipped()
+                .animation(sendPanelAnimation, value: sendMode)
+                .animation(interfaceAnimation, value: editingPresetID)
+            }
+            Divider()
+            footer
+        }
+        .frame(minWidth: min(450, minimumWindowWidth))
+    }
+
     private func updateSidebarForWidth(isNarrow: Bool) {
+        // The monitor keeps the same view identity while resizing. Only the
+        // connection panel changes presentation, without native split-view restoration.
+        if isWindowNarrow && !isNarrow {
+            showingSidebar = true
+        }
         isWindowNarrow = isNarrow
-        if isNarrow, columnVisibility != .detailOnly {
-            sidebarCollapsedForWidth = true
-            withAnimation(interfaceAnimation) { columnVisibility = .detailOnly }
-        } else if !isNarrow, sidebarCollapsedForWidth {
-            // Restore only a sidebar hidden by resizing, leaving manual wide-window choices alone.
-            sidebarCollapsedForWidth = false
-            withAnimation(interfaceAnimation) { columnVisibility = .all }
+        if !isNarrow {
+            showingCompactConnections = false
         }
     }
 
@@ -1025,6 +1049,11 @@ struct ConnectionStatusView: View {
         .frame(width: 700, height: 640)
 }
 
+#Preview("三分屏 · 窄窗口") {
+    ContentView()
+        .frame(width: 480, height: 640)
+}
+
 #if DEBUG
 extension ContentView {
     fileprivate static func sshPreview() -> ContentView {
@@ -1036,6 +1065,11 @@ extension ContentView {
         var view = ContentView()
         view._session = State(initialValue: session)
         return view
+    }
+
+    fileprivate static func compactConnectionsPreview(remote: Bool) -> some View {
+        let view = remote ? sshPreview() : ContentView()
+        return view.sidebar.frame(width: 300, height: 560)
     }
 
     fileprivate static func presetCommandsPreview() -> ContentView {
@@ -1053,6 +1087,14 @@ extension ContentView {
 #Preview("SSH 远程串口") {
     ContentView.sshPreview()
         .frame(width: 1120, height: 780)
+}
+
+#Preview("三分屏 · 本地连接面板") {
+    ContentView.compactConnectionsPreview(remote: false)
+}
+
+#Preview("三分屏 · SSH 连接面板") {
+    ContentView.compactConnectionsPreview(remote: true)
 }
 
 #Preview("常规窗口 · 预设面板") {

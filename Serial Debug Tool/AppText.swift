@@ -977,8 +977,8 @@ enum AppText {
         String(localized: "error.readFailed", defaultValue: "Read failed; the device may have been removed", bundle: bundle, locale: locale)
     }
 
-    static var receiveQueueFull: String {
-        String(localized: "error.receiveQueueFull", defaultValue: "The receive queue is full. The connection was stopped to avoid silent data loss.", bundle: bundle, locale: locale)
+    static func receiveBacklogDiscarded(_ count: Int) -> String {
+        String(localized: "log.receiveBacklogDiscarded", defaultValue: "Receive backlog: discarded \(count) bytes of oldest data; receiving continues.", bundle: bundle, locale: locale)
     }
 
     static var editingPreset: String {

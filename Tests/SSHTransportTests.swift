@@ -32,12 +32,12 @@ private func sshReadMaster(_ fd: Int32, count: Int) async throws -> Data {
     return data
 }
 
-private func sshCollect(_ stream: AsyncThrowingStream<Data, Error>, count: Int) async throws -> Data {
+private func sshCollect(_ stream: AsyncThrowingStream<SerialReceiveBatch, Error>, count: Int) async throws -> Data {
     try await withThrowingTaskGroup(of: Data.self) { group in
         group.addTask {
             var result = Data()
             for try await chunk in stream {
-                result.append(chunk)
+                result.append(chunk.data)
                 if result.count >= count { return result }
             }
             throw SSHCheckError(message: "Premature EOF")
@@ -77,8 +77,8 @@ private final class SSHFixture {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
     }
     deinit { try? FileManager.default.removeItem(at: directory) }
-    func transport() -> SSHSerialTransport {
-        SSHSerialTransport(executableURL: executable, askPassURL: nil, knownHostsURL: hosts)
+    func transport(receiveCapacity: Int = 8 * 1024 * 1024) -> SSHSerialTransport {
+        SSHSerialTransport(receiveCapacity: receiveCapacity, executableURL: executable, askPassURL: nil, knownHostsURL: hosts)
     }
     func replaceTool(_ name: String, source: String) throws {
         let url = directory.appendingPathComponent("tools/" + name)
@@ -95,6 +95,23 @@ private final class SSHFixture {
 
 @Suite("SSH remote serial")
 struct SSHTransportTests {
+    @Test func overloadedSSHBridgeStillReceivesAndSends() async throws {
+        let fixture = try SSHFixture(), terminal = try SSHPTY()
+        let transport = fixture.transport(receiveCapacity: 64)
+        let stream = try await transport.open(fixture.configuration,
+            configuration: SerialConfiguration(path: terminal.path), generation: UUID())
+        let payload = Data((0..<512).map { UInt8($0 % 256) })
+        try #require(payload.withUnsafeBytes { Darwin.write(terminal.master, $0.baseAddress, payload.count) } == payload.count)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(try await sshCollect(stream, count: 64) == payload.suffix(64))
+        #expect(try await transport.write(Data("PING".utf8)) == 4)
+        #expect(try await sshReadMaster(terminal.master, count: 4) == Data("PING".utf8))
+        let latest = Data("LATEST\r\n".utf8)
+        try #require(latest.withUnsafeBytes { Darwin.write(terminal.master, $0.baseAddress, latest.count) } == latest.count)
+        #expect(try await sshCollect(stream, count: latest.count) == latest)
+        await transport.close()
+    }
+
     @Test func endpointValidationAndArgumentsDoNotPermitShellOrOptionInjection() throws {
         for host in ["-oProxyCommand=bad", "host;touch /tmp/test", "host\nother", "user@host", "host/path", ""] {
             #expect(throws: SerialTransportError.self) {

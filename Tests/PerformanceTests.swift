@@ -5,6 +5,88 @@ import Testing
 
 @Suite("Performance workloads")
 struct PerformanceTests {
+    @Test func receiveBufferCoalescesFragmentsAndReclaimsConsumedCapacity() async throws {
+        let buffer = SerialReceiveBuffer(capacity: 4096, batchSize: 1024)
+        let first = Data((0..<4000).map { UInt8($0 % 256) })
+        for byte in first { buffer.append(Data([byte])) }
+        var iterator = buffer.stream().makeAsyncIterator()
+        #expect(try await iterator.next()?.data == first.prefix(1024))
+        let second = Data(repeating: 0xAB, count: 1120)
+        buffer.append(second) // Exactly 4096 unread bytes after prefix compaction.
+        buffer.finish()
+        var remainder = Data()
+        while let chunk = try await iterator.next() {
+            #expect(chunk.data.count <= 1024)
+            #expect(chunk.discardedBytes == 0)
+            remainder.append(chunk.data)
+        }
+        #expect(remainder == Data(first.dropFirst(1024)) + second)
+    }
+
+    @Test func receiveBufferDrainsAcceptedBytesBeforeReportingFailure() async throws {
+        let buffer = SerialReceiveBuffer(capacity: 8, batchSize: 3)
+        let expected = Data([0, 1, 2, 3, 4, 5, 6, 7])
+        buffer.append(expected)
+        buffer.finish(throwing: SerialTransportError(message: "device removed"))
+        buffer.finish() // Closing the descriptor must not overwrite the original failure.
+        var received = Data()
+        do {
+            for try await chunk in buffer.stream() { received.append(chunk.data) }
+            Issue.record("Expected device failure")
+        } catch let error as SerialTransportError {
+            #expect(error.message == "device removed")
+        }
+        #expect(received == expected)
+    }
+
+    @Test func repeatedOverloadKeepsLatestBytesAndReportsTheGapOnce() async throws {
+        let buffer = SerialReceiveBuffer(capacity: 64, batchSize: 16)
+        var sent = Data()
+        for index in 0..<1000 {
+            let fragment = Data(repeating: UInt8(index % 256), count: 17)
+            sent.append(fragment)
+            buffer.append(fragment)
+        }
+        buffer.finish()
+        var received = Data()
+        var gaps: [Int] = []
+        for try await batch in buffer.stream() {
+            received.append(batch.data)
+            if batch.discardedBytes > 0 { gaps.append(batch.discardedBytes) }
+        }
+        #expect(received.count <= 64)
+        #expect(!received.isEmpty)
+        #expect(received == sent.suffix(received.count))
+        #expect(gaps == [sent.count - received.count])
+    }
+
+    @Test func oversizedReadRetainsTailAndLaterReadsContinue() async throws {
+        let buffer = SerialReceiveBuffer(capacity: 8)
+        buffer.append(Data([0, 1, 2]))
+        buffer.append(Data(3..<20))
+        var iterator = buffer.stream().makeAsyncIterator()
+        let tail = try #require(try await iterator.next())
+        #expect(tail.data == Data(12..<20))
+        #expect(tail.discardedBytes == 12)
+        buffer.append(Data([20, 21]))
+        let next = try #require(try await iterator.next())
+        #expect(next.data == Data([20, 21]))
+        #expect(next.discardedBytes == 0)
+        buffer.finish()
+        #expect(try await iterator.next() == nil)
+    }
+
+    @Test func cancellingIdleReceiveUnblocksConsumer() async throws {
+        let buffer = SerialReceiveBuffer()
+        let stream = buffer.stream()
+        let consumer = Task {
+            for try await _ in stream {}
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        consumer.cancel()
+        await #expect(throws: CancellationError.self) { try await consumer.value }
+    }
+
     @Test func descriptorEventsStayIdleAndResumeAcrossSeparateBursts() async throws {
         let pipe = Pipe()
         let input = pipe.fileHandleForReading

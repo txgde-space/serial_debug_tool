@@ -157,7 +157,7 @@
 "error.sendCancelled" = "Transmission cancelled.";
 "error.deviceDisconnected" = "The device disconnected.";
 "error.readFailed" = "Read failed; the device may have been removed";
-"error.receiveQueueFull" = "The receive queue is full. The connection was stopped to avoid silent data loss.";
+"log.receiveBacklogDiscarded" = "Receive backlog: discarded %1$lld bytes of oldest data; receiving continues.";
 "preset.editing" = "Editing Preset";
 "preset.saveShortcut" = "⌘↩ Save";
 "preset.placeholder" = "Enter preset command content…";

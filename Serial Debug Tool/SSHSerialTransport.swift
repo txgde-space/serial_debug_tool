@@ -12,7 +12,7 @@ actor SSHSerialTransport {
     private var readEvents: DescriptorReadEvents?
     private var readBuffer = [UInt8](repeating: 0, count: 16_384)
     private var generation = UUID()
-    private var continuation: AsyncThrowingStream<Data, Error>.Continuation?
+    private var receiveBuffer: SerialReceiveBuffer?
     private var incoming = Data()
     private var diagnostics = Data()
     private var ready = false
@@ -27,15 +27,17 @@ actor SSHSerialTransport {
     func checkedSupport(for token: UUID) -> SSHSupportReport? {
         supportGeneration == token ? supportReport : nil
     }
+    private let receiveCapacity: Int
     private let executableURL: URL
     private let askPassURL: URL?
     private let knownHostsURL: URL?
     private let passwordLookup: @Sendable (String) throws -> String?
 
-    init(executableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh"),
+    init(receiveCapacity: Int = 8 * 1024 * 1024, executableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh"),
          askPassURL: URL? = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main.url(forAuxiliaryExecutable: "ReceiveScriptWorker") : nil,
          knownHostsURL: URL? = nil,
          passwordLookup: @escaping @Sendable (String) throws -> String? = { try SSHKeychain().password(account: $0) }) {
+        self.receiveCapacity = receiveCapacity
         self.executableURL = executableURL
         self.askPassURL = askPassURL
         self.knownHostsURL = knownHostsURL
@@ -49,7 +51,7 @@ actor SSHSerialTransport {
         try? output?.close()
         try? errors?.close()
         if let process, process.isRunning { process.terminate() }
-        continuation?.finish()
+        receiveBuffer?.finish()
     }
 
     func scan(_ ssh: SSHConfiguration, generation token: UUID) async throws -> [SerialPort] {
@@ -65,16 +67,16 @@ actor SSHSerialTransport {
         }
     }
 
-    func open(_ ssh: SSHConfiguration, configuration: SerialConfiguration, generation token: UUID) async throws -> AsyncThrowingStream<Data, Error> {
-        let pair = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(128))
+    func open(_ ssh: SSHConfiguration, configuration: SerialConfiguration, generation token: UUID) async throws -> AsyncThrowingStream<SerialReceiveBatch, Error> {
+        let buffer = SerialReceiveBuffer(capacity: receiveCapacity)
         do {
             try start(ssh, configuration: configuration, token: token)
-            continuation = pair.continuation
-            continuation?.onTermination = { [weak self] _ in Task { await self?.close(ifGeneration: token) } }
+            receiveBuffer = buffer
+            let stream = buffer.stream { [weak self] in Task { await self?.close(ifGeneration: token) } }
             try await awaitReady(token: token, scanning: false)
-            return pair.stream
+            return stream
         } catch {
-            pair.continuation.finish()
+            buffer.finish()
             close(ifGeneration: token)
             throw error
         }
@@ -206,8 +208,8 @@ actor SSHSerialTransport {
         if let token, token != generation { return }
         generation = UUID()
         stopProcess()
-        continuation?.finish()
-        continuation = nil
+        receiveBuffer?.finish()
+        receiveBuffer = nil
         ready = false
     }
 
@@ -232,8 +234,8 @@ actor SSHSerialTransport {
 
     private func fail(_ error: SerialTransportError) {
         failure = error
-        continuation?.finish(throwing: error)
-        continuation = nil
+        receiveBuffer?.finish(throwing: error)
+        receiveBuffer = nil
         ready = false
         stopProcess()
     }
@@ -315,9 +317,7 @@ actor SSHSerialTransport {
                         }
                     }
                 } else if !incoming.isEmpty {
-                    if case .dropped = continuation?.yield(incoming) {
-                        throw SerialTransportError(message: AppText.receiveQueueFull)
-                    }
+                    receiveBuffer?.append(incoming)
                     incoming.removeAll(keepingCapacity: true)
                 }
             }
