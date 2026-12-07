@@ -824,14 +824,11 @@ struct ContentView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                PresetCommandScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(session.presets) { preset in
-                            presetRow(preset)
-                                .presetScrollAnchor(active: currentEditingID == preset.id)
-                                .transition(.opacity)
-                        }
-                    }
+                PresetCommandScrollView(presets: session.presets, onMove: { source, target in
+                    _ = session.movePreset(id: source, toPositionOf: target)
+                }) { preset, gesture in
+                    presetRow(preset, reorderGesture: gesture)
+                        .presetScrollAnchor(active: currentEditingID == preset.id)
                 }
             }
         }
@@ -883,7 +880,7 @@ struct ContentView: View {
         }
     }
 
-    private func presetRow(_ preset: CommandPreset) -> some View {
+    private func presetRow(_ preset: CommandPreset, reorderGesture: AnyGesture<DragGesture.Value>) -> some View {
         PresetCommandRow(
             preset: preset,
             canSend: session.isConnected && !session.isRepeating && !session.isSending,
@@ -893,6 +890,7 @@ struct ContentView: View {
                 if editingPresetID == preset.id { editingPresetID = nil }
                 session.deletePreset(id: preset.id)
             },
+            reorderGesture: reorderGesture,
             isRepeating: session.repeatingPresetID == preset.id,
             canRepeat: session.isConnected && !session.isRepeating && !session.isSending,
             onToggleRepeating: { session.togglePresetRepeating(preset) },

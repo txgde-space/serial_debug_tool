@@ -547,6 +547,28 @@ struct MultiWindowTests {
     }
 
     @Test @MainActor
+    func presetMovesPreserveSharedAndSavedOrder() throws {
+        let context = try WindowTestContext()
+        defer { context.cleanUp() }
+        let first = context.session()
+        let second = context.session()
+        for name in ["A", "B", "C"] {
+            first.input = name
+            first.savePreset(name: name)
+        }
+        let original = first.presets
+        let a = try #require(original.first)
+        let c = try #require(original.last)
+        #expect(first.movePreset(id: a.id, toPositionOf: c.id))
+        #expect(second.presets.map(\.name) == ["B", "C", "A"])
+        #expect(CommandPresetStore(defaults: context.defaults).presets == second.presets)
+        #expect(second.movePreset(id: a.id, toPositionOf: original[1].id))
+        #expect(!first.movePreset(id: a.id, toPositionOf: a.id))
+        #expect(!first.movePreset(id: UUID(), toPositionOf: c.id))
+        #expect(first.presets == original)
+    }
+
+    @Test @MainActor
     func sharedPresetChangesDoNotOverwriteOtherWindowsOrDrafts() throws {
         let context = try WindowTestContext()
         defer { context.cleanUp() }

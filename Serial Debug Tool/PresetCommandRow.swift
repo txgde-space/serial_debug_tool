@@ -1,5 +1,4 @@
 import SwiftUI
-
 @MainActor
 struct PresetCommandRow: View {
     let preset: CommandPreset
@@ -7,6 +6,7 @@ struct PresetCommandRow: View {
     let onSave: (CommandPreset) -> Bool
     let onSend: () -> Void
     let onDelete: () -> Void
+    var reorderGesture: AnyGesture<DragGesture.Value>?
     var isRepeating = false
     var canRepeat = false
     var onToggleRepeating: () -> Void = {}
@@ -82,6 +82,15 @@ struct PresetCommandRow: View {
                 .buttonStyle(.borderless)
                 .help(AppText.deletePreset(preset.name))
                 .accessibilityLabel(AppText.deletePreset(preset.name))
+                if let reorderGesture {
+                    Image(systemName: "line.3.horizontal")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                        .highPriorityGesture(reorderGesture)
+                        .help(AppText.reorderPreset(preset.name))
+                        .accessibilityLabel(AppText.reorderPreset(preset.name))
+                }
             }
             .controlSize(compact ? .small : .regular)
             .font(compact ? .caption : .body)

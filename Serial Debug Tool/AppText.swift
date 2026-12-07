@@ -1093,6 +1093,10 @@ enum AppText {
         String(localized: "preset.delete.confirmation", defaultValue: "Delete the preset “\(name)”? This cannot be undone.", bundle: bundle, locale: locale)
     }
 
+    static func reorderPreset(_ name: String) -> String {
+        String(localized: "preset.reorder", defaultValue: "Drag “\(name)” up or down to reorder", bundle: bundle, locale: locale)
+    }
+
     static func deletePreset(_ name: String) -> String {
         String(localized: "preset.delete", defaultValue: "Delete preset “\(name)”", bundle: bundle, locale: locale)
     }

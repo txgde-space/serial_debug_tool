@@ -185,6 +185,7 @@
 "send.lineEnding.compact" = "行尾";
 "preset.delete.title" = "删除预设？";
 "preset.delete.confirmation" = "确定要删除预设“%1$@”吗？此操作无法撤销。";
+"preset.reorder" = "上下拖动“%1$@”调整顺序";
 "preset.delete" = "删除预设“%1$@”";
 "preset.sendOnce" = "单次发送";
 "preset.repeat" = "按面板设置的间隔定时发送预设“%1$@”";

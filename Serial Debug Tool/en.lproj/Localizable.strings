@@ -185,6 +185,7 @@
 "send.lineEnding.compact" = "Ending";
 "preset.delete.title" = "Delete Preset?";
 "preset.delete.confirmation" = "Delete the preset “%1$@”? This cannot be undone.";
+"preset.reorder" = "Drag “%1$@” up or down to reorder";
 "preset.delete" = "Delete preset “%1$@”";
 "preset.sendOnce" = "Send Once";
 "preset.repeat" = "Repeat preset “%1$@” using the panel interval";

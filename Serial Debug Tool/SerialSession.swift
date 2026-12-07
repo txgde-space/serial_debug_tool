@@ -606,6 +606,10 @@ final class SerialSession {
         return presetStore.update(updated)
     }
 
+    func movePreset(id: UUID, toPositionOf targetID: UUID) -> Bool {
+        presetStore.move(id: id, toPositionOf: targetID)
+    }
+
     func deletePreset(id: UUID) {
         if repeatingPresetID == id { stopRepeating() }
         presetStore.remove(id: id)

@@ -30,6 +30,16 @@ final class CommandPresetStore {
         return true
     }
 
+    func move(id: UUID, toPositionOf targetID: UUID) -> Bool {
+        guard id != targetID,
+              let source = presets.firstIndex(where: { $0.id == id }),
+              let destination = presets.firstIndex(where: { $0.id == targetID }) else { return false }
+        let preset = presets.remove(at: source)
+        presets.insert(preset, at: destination)
+        save()
+        return true
+    }
+
     func remove(id: UUID) {
         guard let index = presets.firstIndex(where: { $0.id == id }) else { return }
         presets.remove(at: index)

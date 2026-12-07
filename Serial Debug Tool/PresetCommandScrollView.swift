@@ -3,14 +3,88 @@ import AppKit
 import QuartzCore
 
 struct PresetCommandScrollView<Content: View>: View {
-    @ViewBuilder let content: Content
+    let presets: [CommandPreset]
+    let onMove: (UUID, UUID) -> Void
+    @ViewBuilder let content: (CommandPreset, AnyGesture<DragGesture.Value>) -> Content
+
+    @State private var frames: [UUID: CGRect] = [:]
+    @GestureState private var drag: RowDrag?
+
+    private struct RowDrag {
+        let id: UUID
+        let distance: CGFloat
+    }
 
     var body: some View {
         GeometryReader { viewport in
             ScrollView {
-                content.environment(\.presetViewportHeight, viewport.size.height)
+                LazyVStack(spacing: 0) {
+                    ForEach(presets) { preset in
+                        let active = drag?.id == preset.id
+                        content(preset, gesture(for: preset.id))
+                            .background(active ? Color(nsColor: .controlBackgroundColor) : .clear)
+                            .shadow(radius: active ? 3 : 0)
+                            .offset(y: offset(for: preset.id))
+                            .zIndex(active ? 1 : 0)
+                            // Measure the original slot, independent of the visual drag offset.
+                            .background {
+                                GeometryReader { row in
+                                    Color.clear.preference(key: PresetRowFrames.self, value: [
+                                        preset.id: row.frame(in: .named("presetRows"))
+                                    ])
+                                }
+                            }
+                    }
+                }
+                .coordinateSpace(name: "presetRows")
+                .onPreferenceChange(PresetRowFrames.self) { frames = $0 }
+                .environment(\.presetViewportHeight, viewport.size.height)
             }
         }
+    }
+
+    private func gesture(for id: UUID) -> AnyGesture<DragGesture.Value> {
+        AnyGesture(DragGesture(minimumDistance: 2, coordinateSpace: .named("presetRows"))
+            .updating($drag) { value, state, _ in
+                state = RowDrag(id: id, distance: value.translation.height)
+            }
+            .onEnded { value in
+                if let target = destination(for: RowDrag(id: id, distance: value.translation.height)) {
+                    onMove(id, target)
+                }
+            })
+    }
+
+    private func destination(for drag: RowDrag) -> UUID? {
+        if drag.distance > 0 {
+            return presets.last { displacement(of: $0.id, by: drag) != 0 }?.id
+        }
+        return presets.first { displacement(of: $0.id, by: drag) != 0 }?.id
+    }
+
+    private func offset(for id: UUID) -> CGFloat {
+        guard let drag else { return 0 }
+        return id == drag.id ? drag.distance : displacement(of: id, by: drag)
+    }
+
+    private func displacement(of id: UUID, by drag: RowDrag) -> CGFloat {
+        guard let source = frames[drag.id], let row = frames[id] else { return 0 }
+        // Make room once the moving edge passes the next row's midpoint.
+        if row.midY > source.midY && row.midY <= source.maxY + drag.distance {
+            return -source.height
+        }
+        if row.midY < source.midY && row.midY >= source.minY + drag.distance {
+            return source.height
+        }
+        return 0
+    }
+}
+
+private struct PresetRowFrames: PreferenceKey {
+    static let defaultValue: [UUID: CGRect] = [:]
+
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
     }
 }
 
